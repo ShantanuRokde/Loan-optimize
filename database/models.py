@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import date, datetime
 
 from sqlalchemy import (
+    event,
     JSON,
     Boolean,
     Date,
@@ -344,3 +345,55 @@ class RefreshRun(Base):
 Index("ix_repay_loan_due", RepaymentHistory.loan_account_no, RepaymentHistory.due_month)
 
 ALL_TABLES = [m.__tablename__ for m in Base.__subclasses__()]
+
+
+# ------------------------------------------------------------------------
+# Immutability guard: once a policy version is locked (Approved, Rejected,
+# Deployed, Superseded, or the seeded baseline) its content can never change.
+# Enforced at flush time so no code path (API, agent, script) can bypass it.
+# Workflow fields (status, deployment_status, approval / deployment stamps)
+# remain updatable so the approval state machine can progress.
+# ------------------------------------------------------------------------
+from sqlalchemy import inspect as _sa_inspect  # noqa: E402
+from sqlalchemy.orm import Session as _Session  # noqa: E402
+
+
+class PolicyImmutableError(RuntimeError):
+    """Attempt to modify a locked (approved / deployed / rejected) policy version."""
+
+
+IMMUTABLE_VERSION_FIELDS = ("version_number", "parent_version", "label", "content_hash", "basis_hash", "profile",
+                            "description", "created_by", "created_at", "source_run_id", "evidence_json")
+
+
+def _was_locked(v: PolicyVersion) -> bool:
+    st = _sa_inspect(v)
+    if st.pending or st.transient:
+        return False
+    hist = st.attrs.is_locked.history
+    if hist.deleted:
+        return bool(hist.deleted[0])
+    return bool(v.is_locked)
+
+
+@event.listens_for(_Session, "before_flush")
+def _guard_locked_policies(session, flush_context, instances):  # noqa: ARG001
+    with session.no_autoflush:
+        for obj in list(session.dirty) + list(session.deleted):
+            if isinstance(obj, PolicyVersion) and _was_locked(obj):
+                if obj in session.deleted:
+                    raise PolicyImmutableError(f"Policy {obj.version_number} is locked and cannot be deleted")
+                st = _sa_inspect(obj)
+                changed = [f for f in IMMUTABLE_VERSION_FIELDS if st.attrs[f].history.has_changes()]
+                if not obj.is_locked:
+                    changed.append("is_locked")
+                if changed:
+                    raise PolicyImmutableError(
+                        f"Policy {obj.version_number} is locked ({obj.status}); cannot change {changed}")
+        for obj in list(session.new) + list(session.dirty) + list(session.deleted):
+            if isinstance(obj, PolicyRule):
+                ver = obj.version if obj.version is not None else session.get(PolicyVersion, obj.version_id)
+                if ver is not None and _was_locked(ver):
+                    raise PolicyImmutableError(
+                        f"Policy {ver.version_number} is locked ({ver.status}); rule {obj.rule_code} cannot be "
+                        "added, edited or removed – create a new version instead")

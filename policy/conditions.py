@@ -48,3 +48,55 @@ def conditions_mask(df: pd.DataFrame, conds: list[dict]) -> pd.Series:
 
 def evaluate_row(row: dict, conds: list[dict]) -> bool:
     return bool(conditions_mask(pd.DataFrame([row]), conds).iloc[0])
+
+
+def merge_conditions(conds: list[dict]) -> tuple[list[dict], bool]:
+    """Combine a conjunction of conditions into the tightest equivalent form.
+
+    Numeric bounds keep the tightest lower/upper bound per field; `in` lists are
+    intersected (order of the first list kept) and `not_in` values removed.
+    Returns (merged_conditions, satisfiable). satisfiable=False means the
+    conjunction can never be true (e.g. score >= 700 AND score < 650)."""
+    order: list[str] = []
+    lower: dict[str, tuple[str, float]] = {}
+    upper: dict[str, tuple[str, float]] = {}
+    ins: dict[str, list] = {}
+    nots: dict[str, set] = {}
+    eqs: dict[str, list[dict]] = {}
+    for c in conds:
+        validate_condition(c)
+        f, op, v = c["field"], c["op"], c["value"]
+        if f not in order:
+            order.append(f)
+        if op in (">", ">="):
+            cur = lower.get(f)
+            if cur is None or v > cur[1] or (v == cur[1] and op == ">"):
+                lower[f] = (op, v)
+        elif op in ("<", "<="):
+            cur = upper.get(f)
+            if cur is None or v < cur[1] or (v == cur[1] and op == "<"):
+                upper[f] = (op, v)
+        elif op == "in":
+            ins[f] = [x for x in ins[f] if x in set(v)] if f in ins else list(v)
+        elif op == "not_in":
+            nots.setdefault(f, set()).update(v)
+        else:
+            eqs.setdefault(f, []).append(c)
+    out: list[dict] = []
+    ok = True
+    for f in order:
+        lo, hi = lower.get(f), upper.get(f)
+        if lo and hi and (lo[1] > hi[1] or (lo[1] == hi[1] and (lo[0] == ">" or hi[0] == "<"))):
+            ok = False
+        if lo:
+            out.append({"field": f, "op": lo[0], "value": lo[1]})
+        if hi:
+            out.append({"field": f, "op": hi[0], "value": hi[1]})
+        if f in ins:
+            vals = [x for x in ins[f] if x not in nots.get(f, set())]
+            ok &= bool(vals)
+            out.append({"field": f, "op": "in", "value": vals})
+        elif f in nots:
+            out.append({"field": f, "op": "not_in", "value": sorted(nots[f], key=str)})
+        out.extend(eqs.get(f, []))
+    return out, ok
