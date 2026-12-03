@@ -14,8 +14,11 @@ from backend.database import get_engine, session_scope
 from database.models import (
     AgentExecutionLog,
     AuditLog,
+    BacktestResult,
     DataQualityLog,
     LoanMaster,
+    PolicyDecision,
+    RefreshRun,
     RepaymentHistory,
     SourceDataset,
 )
@@ -157,6 +160,79 @@ def list_agent_logs(limit: int = 200, agent_name: str | None = None, run_id: str
         if run_id:
             q = q.where(AgentExecutionLog.run_id == run_id)
         return [_row(r) for r in s.scalars(q)]
+
+
+# ------------------------------------------------- decisions / backtests
+def replace_policy_decisions(run_id: str, df: pd.DataFrame) -> int:
+    """Store the latest replayed decisions for the given versions (older rows for
+    those versions are replaced so the table holds one decision per loan/version)."""
+    versions = sorted(df["version_number"].unique().tolist())
+    with session_scope() as s:
+        s.execute(delete(PolicyDecision).where(PolicyDecision.version_number.in_(versions)))
+    out = df.copy()
+    out["run_id"] = run_id
+    out["created_at"] = utcnow()
+    cols = [c.name for c in PolicyDecision.__table__.columns if c.name != "id"]
+    out = out[[c for c in cols if c in out.columns]].astype(object)
+    out = out.where(pd.notna(out), None)
+    out.to_sql(PolicyDecision.__tablename__, get_engine(), if_exists="append", index=False, chunksize=5000)
+    return len(out)
+
+
+def get_policy_decisions(version_number: str | None = None, loan_account_no: str | None = None,
+                         limit: int = 1000) -> list[dict]:
+    with session_scope() as s:
+        q = select(PolicyDecision).order_by(PolicyDecision.id)
+        if version_number:
+            q = q.where(PolicyDecision.version_number == version_number)
+        if loan_account_no:
+            q = q.where(PolicyDecision.loan_account_no == loan_account_no)
+        return [_row(r) for r in s.scalars(q.limit(limit))]
+
+
+def add_backtest_results(rows: list[dict]) -> int:
+    with session_scope() as s:
+        for r in rows:
+            s.add(BacktestResult(run_id=r["run_id"], baseline_version=r["baseline_version"],
+                                 candidate_version=r["candidate_version"], scope=r["scope"], cohort=r.get("cohort"),
+                                 metrics_json=to_jsonable(r["metrics"])))
+    return len(rows)
+
+
+def list_backtest_results(limit: int = 200, candidate_version: str | None = None, scope: str | None = None) -> list[dict]:
+    with session_scope() as s:
+        q = select(BacktestResult).order_by(BacktestResult.id.desc()).limit(limit)
+        if candidate_version:
+            q = q.where(BacktestResult.candidate_version == candidate_version)
+        if scope:
+            q = q.where(BacktestResult.scope == scope)
+        return [_row(r) for r in s.scalars(q)]
+
+
+# ---------------------------------------------------------- refresh runs
+def start_refresh_run(run_id: str, actor: str, stages: list[dict]) -> None:
+    with session_scope() as s:
+        s.add(RefreshRun(run_id=run_id, status="RUNNING", triggered_by=actor, stages_json=to_jsonable(stages)))
+
+
+def update_refresh_run(run_id: str, **fields) -> None:
+    with session_scope() as s:
+        r = s.scalar(select(RefreshRun).where(RefreshRun.run_id == run_id))
+        if r is None:
+            return
+        for k, v in fields.items():
+            setattr(r, k, to_jsonable(v) if k.endswith("_json") else v)
+
+
+def list_refresh_runs(limit: int = 50) -> list[dict]:
+    with session_scope() as s:
+        return [_row(r) for r in s.scalars(select(RefreshRun).order_by(RefreshRun.id.desc()).limit(limit))]
+
+
+def get_refresh_run(run_id: str) -> dict | None:
+    with session_scope() as s:
+        r = s.scalar(select(RefreshRun).where(RefreshRun.run_id == run_id))
+        return None if r is None else _row(r)
 
 
 # ---------------------------------------------------------------- utils

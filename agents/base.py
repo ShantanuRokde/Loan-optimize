@@ -26,6 +26,7 @@ class AgentResult:
     error: str | None = None
     duration_ms: int = 0
     log_id: int | None = None
+    retryable: bool = False           # True only for unexpected crashes (expected AgentErrors are not retried)
 
     @property
     def ok(self) -> bool:
@@ -95,7 +96,8 @@ class BaseAgent:
             res = AgentResult(status="FAILED", error=str(exc), findings=[str(exc)])
         except Exception as exc:  # unexpected
             self.log.exception("%s crashed", self.name)
-            res = AgentResult(status="FAILED", error=f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=6)}")
+            res = AgentResult(status="FAILED", error=f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=6)}",
+                              retryable=True)
         res.duration_ms = int((time.perf_counter() - t0) * 1000)
         res.log_id = log_id
         repo.finish_agent_log(log_id, res.status, res.output, res.findings, res.error)

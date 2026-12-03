@@ -79,6 +79,33 @@ def segment_loans(segment_id: int, model_id: str | None = None, split: str | Non
     return s[s["split"] == split] if split else s
 
 
+def training_plan(ctx: dict, cohort: str | None = None, max_depth: int | None = None,
+                  min_samples_leaf: int | None = None) -> dict:
+    """Build the cohort target + chronological split and decide whether the
+    registered model can be reused (same data, cohort, quarters and parameters)."""
+    cfg = get_config()
+    requested = (resolve_cohort(ctx, cohort), max_depth, min_samples_leaf)
+    cohort = requested[0]
+    data_hash = ctx.get("data_hash") or current_data_hash(cfg)
+    ads = get_processed_datasets(cfg)
+    lf = loan_cohort_frame(ads.loan_master, ads.repayment_history, cohort)
+    qt = cohort_quarter_table(lf, cohort, ads.observation_cutoff)
+    mature = qt.loc[qt["is_mature"], "quarter"].tolist()
+    try:
+        md = build_modeling_data(ads.loan_master, lf, mature)
+    except ValueError as exc:
+        raise AgentError(str(exc)) from exc
+    tc = cfg.tree
+    params = {"max_depth": max_depth or tc.max_depth, "min_samples_leaf": min_samples_leaf or tc.min_samples_leaf,
+              "class_weight": tc.class_weight, "random_state": tc.random_state, "train_challenger": tc.train_challenger}
+    signature = reg.model_signature(data_hash, cohort, md.train_quarters, md.valid_quarters, params)
+    model_id = reg.model_id_for(cohort, signature)
+    retrain, reason = reg.needs_retraining(model_id)
+    return {"key": requested, "cohort": cohort, "md": md, "params": params, "signature": signature,
+            "model_id": model_id, "retrain": retrain, "reason": reason, "data_hash": data_hash,
+            "mature_quarters": mature}
+
+
 class RiskDiscoveryAgent(BaseAgent):
     name = "risk_discovery"
     title = "Risk Discovery & ML Agent"
@@ -91,27 +118,17 @@ class RiskDiscoveryAgent(BaseAgent):
         cfg = get_config()
         t0 = time.perf_counter()
         steps: list[dict] = []
-        cohort = resolve_cohort(ctx, cohort)
-        data_hash = ctx.get("data_hash") or current_data_hash(cfg)
-
-        self.step(f"Building dynamic target for cohort {cohort}", steps, t0)
-        ads = get_processed_datasets(cfg)
-        lf = loan_cohort_frame(ads.loan_master, ads.repayment_history, cohort)
-        qt = cohort_quarter_table(lf, cohort, ads.observation_cutoff)
-        mature = qt.loc[qt["is_mature"], "quarter"].tolist()
-        try:
-            md = build_modeling_data(ads.loan_master, lf, mature)
-        except ValueError as exc:
-            raise AgentError(str(exc)) from exc
+        plan = ctx.get("_training_plan")
+        key = (resolve_cohort(ctx, cohort), max_depth, min_samples_leaf)
+        if plan is None or plan["key"] != key:
+            self.step("Building dynamic target and checking the model registry", steps, t0)
+            plan = training_plan(ctx, cohort, max_depth, min_samples_leaf)
+        cohort, md, params, signature, model_id = (plan["cohort"], plan["md"], plan["params"], plan["signature"],
+                                                    plan["model_id"])
+        data_hash, retrain, reason = plan["data_hash"], plan["retrain"], plan["reason"]
         self.step(f"Chronological split: train {md.train_quarters} ({len(md.train)} loans) → "
                   f"hold-out {md.valid_quarters} ({len(md.valid)} loans)", steps, t0)
-
         tc = cfg.tree
-        params = {"max_depth": max_depth or tc.max_depth, "min_samples_leaf": min_samples_leaf or tc.min_samples_leaf,
-                  "class_weight": tc.class_weight, "random_state": tc.random_state, "train_challenger": tc.train_challenger}
-        signature = reg.model_signature(data_hash, cohort, md.train_quarters, md.valid_quarters, params)
-        model_id = reg.model_id_for(cohort, signature)
-        retrain, reason = reg.needs_retraining(model_id)
         if force_retrain:
             retrain, reason = True, "Retraining forced by user"
 
